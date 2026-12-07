@@ -93,6 +93,18 @@ type DestinationConfig struct {
 	// <path>.committed and making their directory entries durable by other
 	// means (see the connector's description).
 	DirSyncAcceptUnsupported bool `json:"dirSync.acceptUnsupported" default:"false"`
+
+	// AllowTruncateUncommitted lets Open work with an output it cannot prove
+	// it wrote: a non-empty file with no <path>.committed file, or an output
+	// that does not end with a newline and has no recorded committed length.
+	// By default Open refuses both (FILE_OUTPUT_UNCOMMITTED,
+	// FILE_OUTPUT_TAIL_UNTERMINATED) and never shortens the file. When set,
+	// Open appends to such a file and, with a */json record format, first cuts
+	// off everything after its last newline: DATA THAT IS NOT A WHOLE LINE IS
+	// DELETED, up to the whole file when it has no newline (a binary file).
+	// Set it only for an output of v0.12.0 or earlier that a crash may have
+	// left with a partial last line, and unset it again after the first start.
+	AllowTruncateUncommitted bool `json:"allowTruncateUncommitted" default:"false"`
 }
 
 // dirSyncUnsupportedError is the error of syncDir when the filesystem does not
@@ -160,7 +172,7 @@ func (d *Destination) Open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	committed, data, err := openCommitted(ctx, openerFrom(ctx), d.config.Path, file, d.newlineFreeFormat(), d.syncer())
+	committed, data, err := openCommitted(ctx, openerFrom(ctx), d.config.Path, file, d.newlineFreeFormat(), d.config.AllowTruncateUncommitted, d.syncer())
 	if err != nil {
 		_ = file.Close()
 		return err
@@ -249,11 +261,23 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 		return 0, fmt.Errorf("write to output file %q: an earlier write failed; the destination must be opened again "+
 			"(Open removes the unacknowledged part of the failed batch)", d.config.Path)
 	}
-	for _, r := range recs {
+	// written counts the records whose line is in the buffer. A record that
+	// cannot be encoded stops the batch here: the ones before it are made
+	// durable and acknowledged below, and the error says which one failed.
+	written := 0
+	var encodeErr error
+	for i, r := range recs {
 		// Marshal the record once and write it plus its line terminator into the
 		// buffer. Writing the bytes and the newline separately avoids the extra
 		// allocation and copy that append(r.Bytes(), '\n') used to do per record.
-		if _, err := d.writer.Write(r.Bytes()); err != nil {
+		b, err := recordBytes(r)
+		if err != nil {
+			// Nothing of this record is in the buffer, so the output still
+			// ends with a whole line and the destination stays usable.
+			encodeErr = fmt.Errorf("record %d of %d (position %q) cannot be encoded: %w", i, len(recs), r.Position, err)
+			break
+		}
+		if _, err := d.writer.Write(b); err != nil {
 			// A buffered writer can fail here if a buffer-full flush (or a direct
 			// write of an oversized record) hits the file error. At that point we
 			// can no longer attribute which records reached the file, so we report
@@ -265,6 +289,7 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 			d.failed = true
 			return 0, err
 		}
+		written++
 	}
 
 	// Invariant 1: ack only after the destination confirms the durable write.
@@ -286,7 +311,26 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 		return 0, err
 	}
 
+	// Invariant 1: n is the number of records durably written, so the SDK
+	// acknowledges exactly those and nacks the record that failed and the ones
+	// after it (acceptance case DST-12).
+	if encodeErr != nil {
+		return written, encodeErr
+	}
 	return len(recs), nil
+}
+
+// recordBytes returns the line the destination writes for r. opencdc.Record.Bytes
+// panics when a record cannot be marshaled (it assumes records come over gRPC,
+// where that cannot happen); an encoding failure is an error here, so it fails
+// the record and not the process.
+func recordBytes(r opencdc.Record) (b []byte, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			b, err = nil, fmt.Errorf("%v", p)
+		}
+	}()
+	return r.Bytes(), nil
 }
 
 // newlineFreeFormat tells whether the configured record format can never put a

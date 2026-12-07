@@ -67,6 +67,21 @@ specification:
 
     ### Destination
 
+    > **Breaking change: the destination no longer opens an existing output it
+    > cannot prove it wrote.** Up to v0.13.0, when `<path>.committed` was
+    > missing, `Open` cut an existing output back to its last newline: a binary
+    > file, or a text file without a trailing newline, was shortened, possibly
+    > to 0 bytes. Now a non-empty output with no `<path>.committed` is refused
+    > with FILE_OUTPUT_UNCOMMITTED, and nothing is changed. A pipeline that
+    > points the destination at an output of v0.12.0 or earlier needs one action
+    > before it starts: if the file ends with a newline, create an empty
+    > `<path>.committed` next to it (`touch <path>.committed`, with the output's
+    > mode); if a crash may have left a partial last line, inspect the end of
+    > the file and remove the partial record, or set `allowTruncateUncommitted:
+    > true` for the first start to have `Open` cut the output back to its last
+    > newline (and unset it afterwards). An output the destination wrote itself
+    > (v0.13.0 or later) already has `<path>.committed` and is unaffected.
+
     > **Output files created by earlier versions stay world-readable (0644).**
     > This version creates them 0600, but it never changes the mode of an
     > existing file: run `chmod 600` on the output files of existing pipelines.
@@ -117,16 +132,15 @@ specification:
     - If the output file's was not, the crash can lose the whole output, with
       every record acknowledged into it.
     - If the output file's was but `<path>.committed`'s was not, the crash can
-      lose `<path>.committed`. The next `Open` then finds no committed length
-      and keeps the output up to its last newline (the rule for a missing
-      length, below). With a `*/json` record format that removes only the
-      partial last line of the batch that was being written; its complete
-      records stay and are delivered again, so they appear twice. With any
-      other record format a newline can be inside a record. If the output then
-      ends with a newline inside a record of that unacknowledged batch,
-      nothing is cut and that fragment of a record stays in the output, before
-      the redelivered batch. If it ends with no newline, `Open` fails with
-      FILE_OUTPUT_TAIL_UNTERMINATED.
+      lose `<path>.committed`. The next `Open` then finds a non-empty output
+      with no committed-length file and fails with FILE_OUTPUT_UNCOMMITTED,
+      without changing the output: it cannot tell this output from a file it
+      never wrote. Inspect the end of the output. If it ends with a newline,
+      create an empty `<path>.committed` and restart. If it ends in a partial
+      record of the batch that was being written, remove that partial record,
+      or set `allowTruncateUncommitted: true` for one start: with a `*/json`
+      record format `Open` then removes what follows the last newline; its
+      complete records stay and are delivered again, so they appear twice.
 
     Any other error syncing the directory (EIO, ENOSPC, EROFS, and so on)
     always fails `Open`.
@@ -167,18 +181,41 @@ specification:
     and do not edit it. It holds 8 bytes while the destination runs and is
     emptied when the destination stops cleanly.
 
-    When `<path>.committed` is missing or empty (an output written by v0.12.0
-    or earlier, or after a clean stop) and the file does not end with a newline
-    (a crash of v0.12.0 or earlier), `Open` can only cut after the last
-    newline, and does so only if a record cannot contain one. That is decided
-    by the record format's name: every format whose name ends in `/json` (the
-    default `opencdc/json`, and `debezium/json`) is encoded by the SDK's JSON
-    encoder, which escapes newlines inside strings and emits no whitespace, so
-    `Open` removes what follows the last newline, with the same warning. With
-    any other record format (for example `template`) a record can contain a
-    newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED instead of
-    guessing: inspect the end of the file, remove the partial record (or
-    truncate the file), then restart.
+    The destination never shortens a file it did not write, or whose committed
+    length it cannot prove. Without a recorded length `Open` therefore does the
+    following, and changes nothing unless it says so:
+
+    - The output is empty, or does not exist: it is created or used, and a
+      length is recorded.
+    - The output is not empty and `<path>.committed` does not exist (a binary
+      file, another program's file, an output of v0.12.0 or earlier, or one
+      whose `<path>.committed` was deleted): `Open` fails with
+      FILE_OUTPUT_UNCOMMITTED, naming the path, and leaves no
+      `<path>.committed` behind. Point `path` at a new file, or, for an output
+      of this connector that ends with a newline, create an empty
+      `<path>.committed` and restart.
+    - `<path>.committed` exists but is empty (the destination stopped cleanly,
+      or you created it) and the output ends with a newline: nothing is cut.
+    - `<path>.committed` is empty and the output does not end with a newline
+      (a crash of v0.12.0 or earlier, or another program's file): `Open` fails
+      with FILE_OUTPUT_TAIL_UNTERMINATED instead of guessing where the last
+      complete record ends. Inspect the end of the file and remove the partial
+      record, or truncate the file, then restart.
+
+    `allowTruncateUncommitted: true` is the explicit, loud opt-in for the last
+    two cases: `Open` then adopts the output, and cuts it back to its last
+    newline, **deleting everything after it, all of the file if it has no
+    newline**, and logs a warning with the path, the old and new size and the
+    bytes removed. It only cuts when a record cannot contain a newline. That is
+    decided by the record format's name: every format whose name ends in
+    `/json` (the default `opencdc/json`, and `debezium/json`) is encoded by the
+    SDK's JSON encoder, which escapes newlines inside strings and emits no
+    whitespace. With any other record format (for example `template`) a record
+    can contain a newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED
+    even with the setting. Use it for one start, on an output of v0.12.0 or
+    earlier that a crash may have torn, and unset it afterwards. With a valid
+    8-byte `<path>.committed`, cutting back to the recorded length is crash
+    recovery, always done, and needs no setting.
 
     When the output is empty but `<path>.committed` holds a length (the output
     was deleted or emptied), the destination starts again from empty with a
@@ -188,8 +225,8 @@ specification:
     nor an operating-system crash can cause this: the output was truncated,
     replaced or restored from a backup without its `<path>.committed`, or the
     storage lost writes it had reported as synced. Check the file. If it holds
-    what you expect, delete `<path>.committed` and restart: the output is then
-    kept up to its last newline, under the rule above for a missing length.
+    what you expect and ends with a newline, replace `<path>.committed` with an
+    empty file and restart; the rules above for an empty length then apply.
     Otherwise restore the output and `<path>.committed` together from the same
     backup. A `<path>.committed` that is not 0 or 8 bytes long, is a symlink or
     is not a regular file fails with FILE_COMMITTED_LENGTH_INVALID. A path that
@@ -206,8 +243,9 @@ specification:
     length, and if an older version then appends acknowledged records, the
     next `Open` of this version cuts them off as unacknowledged: those records
     are removed from the output and not delivered again. So when you go back to
-    an older version after a crash, delete `<path>.committed` before starting
-    this version again.
+    an older version after a crash, replace `<path>.committed` with an empty file
+    before starting this version again (and, if that older version was
+    stopped mid-write, see FILE_OUTPUT_TAIL_UNTERMINATED above).
 
     Windows: the destination is compile-checked on Windows but not tested
     there. The output and `<path>.committed` are flushed with FlushFileBuffers;
@@ -360,6 +398,21 @@ specification:
         validations:
           - type: required
             value: ""
+      - name: allowTruncateUncommitted
+        description: |-
+          AllowTruncateUncommitted lets Open work with an output it cannot prove
+          it wrote: a non-empty file with no <path>.committed file, or an output
+          that does not end with a newline and has no recorded committed length.
+          By default Open refuses both (FILE_OUTPUT_UNCOMMITTED,
+          FILE_OUTPUT_TAIL_UNTERMINATED) and never shortens the file. When set,
+          Open appends to such a file and, with a */json record format, first cuts
+          off everything after its last newline: DATA THAT IS NOT A WHOLE LINE IS
+          DELETED, up to the whole file when it has no newline (a binary file).
+          Set it only for an output of v0.12.0 or earlier that a crash may have
+          left with a partial last line, and unset it again after the first start.
+        type: bool
+        default: "false"
+        validations: []
       - name: dirSync.acceptUnsupported
         description: |-
           DirSyncAcceptUnsupported makes Open continue, with a warning, when the

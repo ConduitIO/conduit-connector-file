@@ -189,8 +189,10 @@ func TestDestination_OpenCutsBackToCommittedLength(t *testing.T) {
 	}
 }
 
-// An output written by v0.12.0 (or closed cleanly) has no committed length.
-// Open then removes what follows the last newline, and records a length.
+// An output written by v0.12.0 has no committed-length file. With
+// allowTruncateUncommitted set, Open removes what follows the last newline, and
+// records a length. (Without the setting it refuses: see
+// TestDestination_OpenRefusesUncommittedOutput.)
 func TestDestination_OpenWithoutCommittedLength(t *testing.T) {
 	cases := map[string]struct {
 		content string
@@ -210,7 +212,10 @@ func TestDestination_OpenWithoutCommittedLength(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, logs := logCtx()
-			d := openDest(ctx, t, path)
+			d := &Destination{config: DestinationConfig{Config: Config{Path: path}, AllowTruncateUncommitted: true}}
+			if err := d.Open(ctx); err != nil {
+				t.Fatalf("open: %v", err)
+			}
 			if got := readCommitted(t, path); got != int64(tc.keep) {
 				t.Fatalf("committed length after Open = %d, want %d", got, tc.keep)
 			}
@@ -450,7 +455,7 @@ func TestDestination_OpenWithoutCommittedLengthDependsOnFormat(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			d := &Destination{config: DestinationConfig{Config: Config{Path: path}}}
+			d := &Destination{config: DestinationConfig{Config: Config{Path: path}, AllowTruncateUncommitted: true}}
 			d.config.RecordFormat = tc.format
 			err := d.Open(context.Background())
 			t.Cleanup(func() { _ = d.Teardown(context.Background()) })

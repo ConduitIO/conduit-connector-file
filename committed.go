@@ -49,12 +49,20 @@ package file
 // directory, so that a newly created output and committed-length file still
 // exist after a crash.
 //
-// A committed-length file of 0 bytes (or none at all) means no length is
-// recorded: the output was written by a version without this file, or the
+// A committed-length file of 0 bytes means no length is recorded: the
 // destination stopped cleanly (Teardown empties the file, so a later run of an
 // older version, which appends without updating it, is never cut back to a
-// stale length). Open then removes only what follows the last newline, which
-// is all a torn write can leave when records have no newline of their own.
+// stale length). The output then ends with a newline and Open keeps all of it.
+//
+// A MISSING committed-length file next to a non-empty output means the
+// destination has no record of having written that output: it is a file of
+// another program, or an output of v0.12.0 or earlier. Open refuses it
+// (FILE_OUTPUT_UNCOMMITTED) and never shortens it, unless
+// allowTruncateUncommitted is set. The same holds for an empty committed-length
+// file next to an output that does not end with a newline: the destination
+// cannot prove where its last complete record ends, so it does not cut
+// (FILE_OUTPUT_TAIL_UNTERMINATED). Only allowTruncateUncommitted permits Open to
+// cut such an output back to its last newline.
 //
 // The committed length is only kept for a regular file. A device or a FIFO
 // (for example /dev/stdout) cannot be truncated and is written as before.
@@ -84,8 +92,8 @@ func committedPath(path string) string { return path + committedSuffix }
 
 // openCommitted prepares the output file f (opened for appending at path) for
 // writing: if it is a regular file, it cuts it back to its committed length
-// (or, without one, to the end of its last line), records that length and
-// returns the open committed-length file. For an output that is not a regular
+// (without one, it refuses to cut unless allowTruncate is set, see
+// lengthToKeep), records that length and returns the open committed-length file. For an output that is not a regular
 // file it returns nil and changes nothing. On error the output is unchanged
 // unless the error is from recording the length after the cut.
 //
@@ -96,7 +104,7 @@ func committedPath(path string) string { return path + committedSuffix }
 // It also returns a second, read-write descriptor of the output, which the
 // caller keeps to fsync the output (see Destination.data) and closes with it.
 // sync makes a file durable (syncFile outside tests).
-func openCommitted(ctx context.Context, open Opener, path string, f *os.File, newlineFree bool, sync func(*os.File) error) (_, _ *os.File, err error) {
+func openCommitted(ctx context.Context, open Opener, path string, f *os.File, newlineFree, allowTruncate bool, sync func(*os.File) error) (_, _ *os.File, err error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat output file %q: %w", path, err)
@@ -130,13 +138,21 @@ func openCommitted(ctx context.Context, open Opener, path string, f *os.File, ne
 
 	cpath := committedPath(path)
 	perm := info.Mode().Perm()
-	c, cinfo, err := openCommittedFile(open, path, perm)
+	c, cinfo, existed, err := openCommittedFile(open, path, perm)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() {
 		if err != nil {
 			_ = c.Close()
+			if !existed {
+				// Invariant 3: guard: uncommitted-marker-not-left tests=TestDestination_OpenRefusesUncommittedOutput
+				// Open created this empty
+				// committed-length file. An empty file reads as "stopped
+				// cleanly", so leaving it after a refusal would make the next
+				// Open treat a file the destination never wrote as its own.
+				_ = os.Remove(cpath)
+			}
 		}
 	}()
 	// The committed-length file is part of the output: whoever may read the
@@ -148,7 +164,7 @@ func openCommitted(ctx context.Context, open Opener, path string, f *os.File, ne
 	}
 
 	size := info.Size()
-	keep, err := lengthToKeep(ctx, path, c, cinfo.Size(), r, size, newlineFree)
+	keep, err := lengthToKeep(ctx, path, c, cinfo.Size(), existed, r, size, newlineFree, allowTruncate)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -166,8 +182,10 @@ func openCommitted(ctx context.Context, open Opener, path string, f *os.File, ne
 			Int64("newSize", keep).
 			Int64("bytesRemoved", size-keep).
 			Bool("committedLengthRecorded", cinfo.Size() == committedSize).
+			Bool("allowTruncateUncommitted", cinfo.Size() != committedSize).
 			Msg("removed the end of the output file that was written by a write that never completed " +
-				"(the connector was stopped mid-write); those records were not acknowledged and are delivered again")
+				"(the connector was stopped mid-write), or, with allowTruncateUncommitted set, the end of an output " +
+				"with no committed length; those records were not acknowledged and are delivered again")
 	}
 	// Invariant 1 and 5: the same durable order as every Write (see
 	// commitLength), so the length Open records never covers bytes an older
@@ -203,8 +221,9 @@ func commitLength(path string, data, c *os.File, n int64, sync func(*os.File) er
 }
 
 // openCommittedFile opens (or creates, with perm) the committed-length file of
-// the output at path and returns it with its FileInfo.
-func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, _ os.FileInfo, err error) {
+// the output at path and returns it with its FileInfo. existed tells whether
+// the file was there before this call (false: this call created it).
+func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, _ os.FileInfo, existed bool, err error) {
 	cpath := committedPath(path)
 	// Defense in depth: the committed-length file is the connector's own and
 	// is never a link or anything but a regular file. Whoever can write the
@@ -215,18 +234,21 @@ func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, 
 			Code: ErrCodeCommittedLengthInvalid,
 			Path: path,
 			Msg:  fmt.Sprintf("committed-length file %q is %s: it must be a regular file the destination created", cpath, what),
-			Fix:  fmt.Sprintf("remove %q (the destination creates it again); the output is kept up to its last complete line", cpath),
+			Fix:  fmt.Sprintf("remove %q and, if the output ends with a newline, create an empty regular file in its place", cpath),
 		}
 	}
 	// The open itself refuses a link (O_NOFOLLOW on unix, the handle's
 	// reparse-point attribute on Windows), so no path is checked after it
 	// and nothing can be swapped in between a check and the open.
+	// Lstat, not Stat: a link is refused below, and a dangling one exists.
+	_, statErr := os.Lstat(cpath)
+	existed = statErr == nil || !errors.Is(statErr, os.ErrNotExist)
 	c, err := openCommittedNoFollow(open, cpath, perm)
 	if errors.Is(err, errCommittedIsLink) {
-		return nil, nil, notOwn("a symlink")
+		return nil, nil, true, notOwn("a symlink")
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("open committed-length file %q: %w", cpath, err)
+		return nil, nil, true, fmt.Errorf("open committed-length file %q: %w", cpath, err)
 	}
 	defer func() {
 		if err != nil {
@@ -235,13 +257,13 @@ func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, 
 	}()
 	cinfo, err := c.Stat()
 	if err != nil {
-		return nil, nil, fmt.Errorf("stat committed-length file %q: %w", cpath, err)
+		return nil, nil, true, fmt.Errorf("stat committed-length file %q: %w", cpath, err)
 	}
 	// Checked on the open handle, so it describes the file that is used.
 	if !cinfo.Mode().IsRegular() {
-		return nil, nil, notOwn("not a regular file")
+		return nil, nil, true, notOwn("not a regular file")
 	}
-	return c, cinfo, nil
+	return c, cinfo, existed, nil
 }
 
 // errCommittedIsLink is returned by openCommittedNoFollow when the
@@ -249,34 +271,64 @@ func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, 
 var errCommittedIsLink = errors.New("committed-length file is a link")
 
 // lengthToKeep returns how many bytes of the output (r, size bytes) are kept,
-// from the committed-length file c (csize bytes).
-func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, r io.ReaderAt, size int64, newlineFree bool) (int64, error) {
+// from the committed-length file c (csize bytes). existed tells whether c was
+// there before this Open; allowTruncate is the allowTruncateUncommitted setting.
+//
+// Invariant 3 and 6: without a committed length it never returns less than
+// size unless allowTruncate is set. The destination cuts only what it can
+// prove it wrote and did not acknowledge.
+func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, existed bool, r io.ReaderAt, size int64, newlineFree, allowTruncate bool) (int64, error) {
 	cpath := committedPath(path)
 	switch csize {
 	case 0:
-		// No length recorded: an output written by an earlier version, or
-		// one the destination closed cleanly (or, with
-		// dirSync.acceptUnsupported, one whose new committed-length file an
-		// operating-system crash lost). A clean output ends with a
-		// newline and nothing is cut. An output that does not was torn by a
-		// crash of v0.12.0 or earlier. When records cannot contain a newline,
-		// all a torn write can leave is a partial last line, so cutting after
-		// the last newline removes exactly the unacknowledged part. When they
-		// can, the last newline may be inside the torn record, and the
-		// destination does not guess.
+		if size == 0 {
+			return 0, nil
+		}
+		if !existed && !allowTruncate {
+			// Invariant 3 and 6: guard: uncommitted-output-refused tests=TestDestination_OpenRefusesUncommittedOutput
+			// A non-empty output and no committed-length file: the
+			// destination has no record of writing these bytes (a binary
+			// file, a text file of another program, or an output of v0.12.0
+			// or earlier). It must not cut it, and must not append to it
+			// either without being told it may.
+			return 0, &CodedError{
+				Code: ErrCodeOutputUncommitted,
+				Path: path,
+				Msg: fmt.Sprintf("the output file is not empty (%d bytes) and has no committed-length file %q, so the destination "+
+					"cannot tell whether it wrote this file; it is not opened, and nothing was changed", size, cpath),
+				Fix: fmt.Sprintf("if the file is not an output of this connector, point path at a new file. If it is an output of "+
+					"v0.12.0 or earlier that ends with a newline, create an empty %q and restart. If it may end in a partial "+
+					"record left by a crash and you accept that the end after its last newline is removed, set "+
+					"allowTruncateUncommitted to true", cpath),
+			}
+		}
+		// An empty committed-length file: the destination stopped cleanly
+		// (or an older version wrote the output). A clean output ends with a
+		// newline and nothing is cut.
 		keep, err := lastLineEnd(r, size)
-		if err != nil || keep == size || newlineFree {
+		if err != nil || keep == size {
 			return keep, err
+		}
+		// The output does not end with a newline. A crash of v0.12.0 or
+		// earlier can leave that, and, when records cannot contain a
+		// newline, all a torn write leaves is a partial last line. But so
+		// does a file the destination never wrote. Cut only when the
+		// operator said so, and only when the record format cannot put a
+		// newline inside a record.
+		if allowTruncate && newlineFree {
+			// Invariant 3 and 6: guard: tail-cut-needs-opt-in tests=TestDestination_OpenRefusesUnterminatedTail
+			return keep, nil
 		}
 		return 0, &CodedError{
 			Code: ErrCodeOutputTailUnterminated,
 			Path: path,
-			Msg: fmt.Sprintf("the output file does not end with a newline and no committed length is recorded; "+
-				"the configured record format can put a newline inside a record, so the end of the last complete "+
-				"record is unknown (%d bytes follow the last newline). This only happens on the first start after "+
-				"upgrading from v0.12.0 or earlier following a crash, or, with dirSync.acceptUnsupported set, after an "+
-				"operating-system crash lost a new committed-length file", size-keep),
-			Fix: "inspect the end of the output file, remove the partial record (or truncate the file), then restart",
+			Msg: fmt.Sprintf("the output file does not end with a newline and no committed length is recorded, so the end of "+
+				"the last complete record cannot be proven (%d bytes follow the last newline); nothing was changed. This "+
+				"happens after a crash of v0.12.0 or earlier, after an operating-system crash lost a new committed-length "+
+				"file (with dirSync.acceptUnsupported set), or when the file is not an output of this connector", size-keep),
+			Fix: "inspect the end of the output file and remove the partial record (or truncate the file), then restart. " +
+				"With a */json record format (the default) you can instead set allowTruncateUncommitted to true to have Open " +
+				"cut the output back to its last newline",
 		}
 	case committedSize:
 	default:
@@ -284,7 +336,7 @@ func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, r i
 			Code: ErrCodeCommittedLengthInvalid,
 			Path: path,
 			Msg:  fmt.Sprintf("committed-length file %q is %d bytes long, want 0 or %d", cpath, csize, committedSize),
-			Fix:  "this file is written only by the destination; restore it from the same backup as the output, or delete it to keep the output up to its last complete line",
+			Fix:  "this file is written only by the destination; restore it from the same backup as the output, or replace it with an empty file if the output ends with a newline",
 		}
 	}
 
@@ -298,7 +350,7 @@ func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, r i
 			Code: ErrCodeCommittedLengthInvalid,
 			Path: path,
 			Msg:  fmt.Sprintf("committed-length file %q holds %d, which is not a file length", cpath, u),
-			Fix:  "this file is written only by the destination; restore it from the same backup as the output, or delete it to keep the output up to its last complete line",
+			Fix:  "this file is written only by the destination; restore it from the same backup as the output, or replace it with an empty file if the output ends with a newline",
 		}
 	}
 	committed := int64(u)
@@ -316,9 +368,9 @@ func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, r i
 			Path: path,
 			Msg: msg + "; the output was changed outside the connector (truncated, replaced, or restored without " +
 				"its committed-length file), or the storage lost writes it had reported as synced",
-			Fix: fmt.Sprintf("check the output file. If it holds what you expect, delete %q and restart: the output is "+
-				"kept up to its last newline (with a record format other than */json, an output that does not end with "+
-				"a newline is then refused with %s until its partial record is removed). Otherwise restore the output "+
+			Fix: fmt.Sprintf("check the output file. If it holds what you expect and ends with a newline, replace %q with an "+
+				"empty file and restart (an output that does not end with a newline is then refused with %s until its "+
+				"partial record is removed, or allowTruncateUncommitted is set). Otherwise restore the output "+
 				"and %q together from the same backup", cpath, ErrCodeOutputTailUnterminated, cpath),
 		}
 	}

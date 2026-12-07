@@ -54,12 +54,20 @@ const (
 	// not 0 or 8 bytes long, holds a length that is out of range, or is a
 	// symlink or not a regular file.
 	ErrCodeCommittedLengthInvalid = "FILE_COMMITTED_LENGTH_INVALID"
+	// ErrCodeOutputUncommitted: the destination's output is not empty and has
+	// no committed-length file, so the destination cannot tell whether it wrote
+	// it (a binary file, another program's file, or an output of v0.12.0 or
+	// earlier). Open refuses it and changes nothing, unless
+	// allowTruncateUncommitted is set.
+	ErrCodeOutputUncommitted = "FILE_OUTPUT_UNCOMMITTED"
 	// ErrCodeOutputTailUnterminated: the destination's output does not end
-	// with a newline, no committed length is recorded, and the configured
-	// record format can put a newline inside a record, so the end of the last
-	// complete record cannot be found. Only after a crash of v0.12.0 or
-	// earlier, or, with dirSync.acceptUnsupported set, after an
-	// operating-system crash that lost a new committed-length file.
+	// with a newline and no committed length is recorded, so the end of the
+	// last complete record cannot be proven. After a crash of v0.12.0 or
+	// earlier, after an operating-system crash lost a new committed-length file
+	// (with dirSync.acceptUnsupported set), or for a file the destination did
+	// not write. Open refuses it and changes nothing; with
+	// allowTruncateUncommitted set and a */json record format it cuts the
+	// output back to its last newline instead.
 	ErrCodeOutputTailUnterminated = "FILE_OUTPUT_TAIL_UNTERMINATED"
 	// ErrCodeDirSyncUnsupported: the filesystem of the destination's output
 	// rejected an fsync of the output's directory as unsupported (EINVAL,
