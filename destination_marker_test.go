@@ -244,3 +244,40 @@ func TestDestination_OpenRefusesInvalidV2Marker(t *testing.T) {
 		})
 	}
 }
+
+// The destination holds an exclusive lock on its output while it is open: a
+// second destination on the same path refuses, changes nothing, and works once
+// the first is torn down.
+func TestDestination_SecondDestinationOnSamePathIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	ctx := context.Background()
+	first := openDest(ctx, t, path)
+	writeAll(t, first, benchmarkRecord(1))
+	want := readFile(t, path)
+	marker := readMarker(t, path)
+
+	second, err := openRaw(ctx, path, false)
+	wantCoded(t, err, ErrCodeOutputLocked, path)
+	if got := readFile(t, path); got != want {
+		t.Fatalf("the refused Open changed the output")
+	}
+	if got := readMarker(t, path); got != marker {
+		t.Fatalf("the refused Open changed the marker: %+v, want %+v", got, marker)
+	}
+	if err := second.Teardown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	writeAll(t, first, benchmarkRecord(2)) // the holder is unaffected
+
+	if err := first.Teardown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	second, err = openRaw(ctx, path, false)
+	if err != nil {
+		t.Fatalf("Open after the holder stopped: %v", err)
+	}
+	if err := second.Teardown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertWholeRecords(t, path, benchmarkRecord(1), benchmarkRecord(2))
+}

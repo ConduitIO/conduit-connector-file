@@ -132,6 +132,9 @@ func TestDestinationWriteAppend(t *testing.T) {
 	first := readFile(t, path)
 
 	// Reopen the same path: prior lines must survive and new lines append.
+	if err := d.Teardown(context.Background()); err != nil { // the output is locked while open
+		t.Fatal(err)
+	}
 	d2 := newTestDestination(t, path)
 	writeAll(t, d2, benchmarkRecord(2))
 

@@ -254,9 +254,18 @@ is not a regular file fails with FILE_COMMITTED_LENGTH_INVALID. A path that
 is not a regular file (a device such as `/dev/stdout`, a FIFO) is written
 as before, without `<path>.committed` and without fsync.
 
-The destination owns its output file: do not point two destinations, or
-another writer, at the same path, and do not let a source's
-`rotatedPattern` match `<path>.committed`.
+**The output file must be owned by this destination.** Do not point two
+destinations, or any other writer, at the same path, and do not let a
+source's `rotatedPattern` match `<path>.committed`. While it is open, the
+destination holds an exclusive advisory lock on the output (`flock` on
+unix; on Windows `LockFileEx` on one byte past the end of any real file, so
+reads and writes are unaffected). A second destination, in the same process
+or another, fails `Open` with FILE_OUTPUT_LOCKED and changes nothing. The
+lock is advisory: a writer that does not take it (an editor, `echo >>`,
+v0.12.0 or earlier) is not excluded, and is unsupported. That the output
+has no other writer is a precondition of the committed-length marker: bytes
+such a writer appends while a batch is in flight cannot be told from the
+batch's own bytes, and a crash recovery then removes them.
 
 Upgrading from v0.13.0: its `<path>.committed` holds only L (8 bytes), with no
 identity and no E, so after a crash `Open` cannot tell whether the bytes past

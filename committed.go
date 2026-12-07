@@ -181,6 +181,23 @@ func openCommitted(ctx context.Context, open Opener, path string, f *os.File, ne
 		return nil, nil, commitState{}, fmt.Errorf("output file %q was replaced while it was being opened; open the destination again", path)
 	}
 
+	// Invariant 3 and 6: guard: output-lock-held tests=TestDestination_SecondDestinationOnSamePathIsRefused
+	// The destination owns its output for as long as it is open: a second
+	// destination (or any tool that takes the same lock) cannot interleave
+	// writes with it, or cut the file under it. The lock is advisory: a writer
+	// that does not take it is unsupported (see the README).
+	if err := lockOutput(r); err != nil {
+		if errors.Is(err, errLocked) {
+			return nil, nil, commitState{}, &CodedError{
+				Code: ErrCodeOutputLocked,
+				Path: path,
+				Msg:  "another destination (or tool) holds the lock on this output file, so the two would interleave writes",
+				Fix:  "point each destination at its own file, stop the other holder, then start again",
+			}
+		}
+		return nil, nil, commitState{}, fmt.Errorf("lock output file %q: %w", path, err)
+	}
+
 	cpath := committedPath(path)
 	perm := info.Mode().Perm()
 	c, cinfo, existed, err := openCommittedFile(open, path, perm)
@@ -340,6 +357,9 @@ func openCommittedFile(open Opener, path string, perm os.FileMode) (_ *os.File, 
 	}
 	return c, cinfo, existed, nil
 }
+
+// errLocked is returned by lockOutput when another holder has the output.
+var errLocked = errors.New("output file is locked by another holder")
 
 // errCommittedIsLink is returned by openCommittedNoFollow when the
 // committed-length path is a symlink (or, on Windows, any reparse point).

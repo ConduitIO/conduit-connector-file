@@ -71,6 +71,10 @@ const (
 	// allowTruncateUncommitted set and a */json record format it cuts the
 	// output back to its last newline instead.
 	ErrCodeOutputTailUnterminated = "FILE_OUTPUT_TAIL_UNTERMINATED"
+	// ErrCodeOutputLocked: another destination, in this or another process (or
+	// a tool that takes the same advisory lock), holds the output file. Open
+	// refuses, so two writers never interleave.
+	ErrCodeOutputLocked = "FILE_OUTPUT_LOCKED"
 	// ErrCodeDirSyncUnsupported: the filesystem of the destination's output
 	// rejected an fsync of the output's directory as unsupported (EINVAL,
 	// ENOTSUP or EOPNOTSUPP; some network and FUSE filesystems do), so a
