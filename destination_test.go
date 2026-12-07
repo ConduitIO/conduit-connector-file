@@ -132,6 +132,9 @@ func TestDestinationWriteAppend(t *testing.T) {
 	first := readFile(t, path)
 
 	// Reopen the same path: prior lines must survive and new lines append.
+	if err := d.Teardown(context.Background()); err != nil { // the output is locked while open
+		t.Fatal(err)
+	}
 	d2 := newTestDestination(t, path)
 	writeAll(t, d2, benchmarkRecord(2))
 
@@ -175,7 +178,7 @@ func TestDestinationWriteOversizedRecord(t *testing.T) {
 		Key:       opencdc.StructuredData{"id": 1},
 		Payload: opencdc.Change{
 			After: opencdc.StructuredData{
-				"blob": strings.Repeat("x", writerBufferSize*2),
+				"blob": strings.Repeat("x", 128*1024),
 			},
 		},
 	}

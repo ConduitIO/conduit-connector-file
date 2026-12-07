@@ -43,8 +43,10 @@ const (
 	ErrCodeRotatedPatternInvalid = "FILE_ROTATED_PATTERN_INVALID"
 	// ErrCodeCommittedLengthMismatch: the destination's committed-length file
 	// (<path>.committed) does not describe the output file: the output is
-	// shorter than the committed length (and not empty), or the committed
-	// length does not end a line. The destination fsyncs the output before it
+	// shorter than the committed length (and not empty), the committed length
+	// does not end a line, the output is not the file (inode) the
+	// marker was recorded for, it is longer than the end of the batch in
+	// flight, or a v0.13.0 marker is followed by bytes it cannot account for. The destination fsyncs the output before it
 	// records a length, so a kill or an operating-system crash cannot cause
 	// this. The output was truncated, replaced or restored from a backup
 	// without its committed-length file, or the storage lost writes it had
@@ -54,13 +56,25 @@ const (
 	// not 0 or 8 bytes long, holds a length that is out of range, or is a
 	// symlink or not a regular file.
 	ErrCodeCommittedLengthInvalid = "FILE_COMMITTED_LENGTH_INVALID"
+	// ErrCodeOutputUncommitted: the destination's output is not empty and has
+	// no committed-length file, so the destination cannot tell whether it wrote
+	// it (a binary file, another program's file, or an output of v0.12.0 or
+	// earlier). Open refuses it and changes nothing, unless
+	// allowTruncateUncommitted is set.
+	ErrCodeOutputUncommitted = "FILE_OUTPUT_UNCOMMITTED"
 	// ErrCodeOutputTailUnterminated: the destination's output does not end
-	// with a newline, no committed length is recorded, and the configured
-	// record format can put a newline inside a record, so the end of the last
-	// complete record cannot be found. Only after a crash of v0.12.0 or
-	// earlier, or, with dirSync.acceptUnsupported set, after an
-	// operating-system crash that lost a new committed-length file.
+	// with a newline and no committed length is recorded, so the end of the
+	// last complete record cannot be proven. After a crash of v0.12.0 or
+	// earlier, after an operating-system crash lost a new committed-length file
+	// (with dirSync.acceptUnsupported set), or for a file the destination did
+	// not write. Open refuses it and changes nothing; with
+	// allowTruncateUncommitted set and a */json record format it cuts the
+	// output back to its last newline instead.
 	ErrCodeOutputTailUnterminated = "FILE_OUTPUT_TAIL_UNTERMINATED"
+	// ErrCodeOutputLocked: another destination, in this or another process (or
+	// a tool that takes the same advisory lock), holds the output file. Open
+	// refuses, so two writers never interleave.
+	ErrCodeOutputLocked = "FILE_OUTPUT_LOCKED"
 	// ErrCodeDirSyncUnsupported: the filesystem of the destination's output
 	// rejected an fsync of the output's directory as unsupported (EINVAL,
 	// ENOTSUP or EOPNOTSUPP; some network and FUSE filesystems do), so a

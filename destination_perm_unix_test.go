@@ -80,6 +80,9 @@ func TestDestination_CommittedFileHasOutputMode(t *testing.T) {
 	if err := os.Chmod(path, 0o640); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.Teardown(context.Background()); err != nil { // the output is locked while open
+		t.Fatal(err)
+	}
 	d2 := newTestDestination(t, path)
 	writeAll(t, d2, permRecord())
 	assertMode(t, committedPath(path), 0o640)

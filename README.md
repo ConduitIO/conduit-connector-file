@@ -69,6 +69,23 @@ format, which v0.10.x cannot read.
 
 ### Destination
 
+> **Breaking change: the destination no longer opens an existing output it
+> cannot prove it wrote.** Up to v0.13.0, when `<path>.committed` was
+> missing, `Open` cut an existing output back to its last newline: a binary
+> file, or a text file without a trailing newline, was shortened, possibly
+> to 0 bytes. Now a non-empty output with no `<path>.committed` is refused
+> with FILE_OUTPUT_UNCOMMITTED, and nothing is changed. A pipeline that
+> points the destination at an output of v0.12.0 or earlier needs one action
+> before it starts: if the file ends with a newline, create an empty
+> `<path>.committed` next to it (`touch <path>.committed`, with the output's
+> mode); if a crash may have left a partial last line, inspect the end of
+> the file and remove the partial record, or set `allowTruncateUncommitted:
+> true` for the first start to have `Open` cut the output back to its last
+> newline (and unset it afterwards). An output the destination wrote itself
+> (v0.13.0 or later) already has `<path>.committed` and is unaffected,
+> except that a v0.13.0 marker followed by bytes is refused too (see
+> Upgrading from v0.13.0 below), and the marker moves to a new format.
+
 > **Output files created by earlier versions stay world-readable (0644).**
 > This version creates them 0600, but it never changes the mode of an
 > existing file: run `chmod 600` on the output files of existing pipelines.
@@ -119,16 +136,15 @@ on which entries were made durable first:
 - If the output file's was not, the crash can lose the whole output, with
   every record acknowledged into it.
 - If the output file's was but `<path>.committed`'s was not, the crash can
-  lose `<path>.committed`. The next `Open` then finds no committed length
-  and keeps the output up to its last newline (the rule for a missing
-  length, below). With a `*/json` record format that removes only the
-  partial last line of the batch that was being written; its complete
-  records stay and are delivered again, so they appear twice. With any
-  other record format a newline can be inside a record. If the output then
-  ends with a newline inside a record of that unacknowledged batch,
-  nothing is cut and that fragment of a record stays in the output, before
-  the redelivered batch. If it ends with no newline, `Open` fails with
-  FILE_OUTPUT_TAIL_UNTERMINATED.
+  lose `<path>.committed`. The next `Open` then finds a non-empty output
+  with no committed-length file and fails with FILE_OUTPUT_UNCOMMITTED,
+  without changing the output: it cannot tell this output from a file it
+  never wrote. Inspect the end of the output. If it ends with a newline,
+  create an empty `<path>.committed` and restart. If it ends in a partial
+  record of the batch that was being written, remove that partial record,
+  or set `allowTruncateUncommitted: true` for one start: with a `*/json`
+  record format `Open` then removes what follows the last newline; its
+  complete records stay and are delivered again, so they appear twice.
 
 Any other error syncing the directory (EIO, ENOSPC, EROFS, and so on)
 always fails `Open`.
@@ -156,7 +172,7 @@ batches (the engine or the SDK then picks the batch size).
 A process that is killed while writing (SIGKILL, the OOM killer) can leave
 the file ending in part of a line: Linux stops a write at a page boundary
 when the process is killed. On `Open` the destination cuts the file back
-to the length recorded in `<path>.committed`, and logs a warning with the
+to the length L recorded in `<path>.committed`, and logs a warning with the
 path, the old and new size and the number of bytes removed. Those bytes are
 the start of a batch that was never acknowledged and is delivered again, so
 the next record never lands on a partial line. After an operating-system
@@ -164,52 +180,125 @@ crash the recorded length can be behind the output by at most that one
 batch (the output was synced, the length was not yet), and the cut removes
 only that unacknowledged batch.
 
+The cut happens only when `Open` can prove those bytes are that batch.
+Before it writes a batch, the destination records in `<path>.committed`
+where the batch ends (E) and fsyncs it; it then writes the batch, fsyncs the
+output, and records the new length. The marker also holds the inode of the
+output (on Windows the file index), and the device number for diagnostics.
+`Open` cuts only when the inode is the same and L <= size <= E. The device
+number is not compared, so a remount (overlay, NFS, a moved volume) after a
+crash does not refuse the output.
+Anything else fails with FILE_COMMITTED_LENGTH_MISMATCH and changes
+nothing: a different file at the same path (replaced, copied or restored
+from a backup), or bytes past E, which the batch in flight did not write
+(for example records an older version appended after a downgrade, which may
+be acknowledged data). This costs one more small write and fsync per batch
+than v0.13.0 (three fsyncs instead of two).
+
 `<path>.committed` is part of the output: keep it with the file (it has
 the output file's mode), back it up and restore it together with the file,
-and do not edit it. It holds 8 bytes while the destination runs and is
-emptied when the destination stops cleanly.
+and do not edit it. It holds 40 bytes (format v2: the magic `FILECMT2`, L, E,
+device and inode) while the destination runs and is emptied when the
+destination stops cleanly. v0.13.0 wrote 8 bytes (L alone), with no identity
+and no E; see Upgrading below.
 
-When `<path>.committed` is missing or empty (an output written by v0.12.0
-or earlier, or after a clean stop) and the file does not end with a newline
-(a crash of v0.12.0 or earlier), `Open` can only cut after the last
-newline, and does so only if a record cannot contain one. That is decided
-by the record format's name: every format whose name ends in `/json` (the
-default `opencdc/json`, and `debezium/json`) is encoded by the SDK's JSON
-encoder, which escapes newlines inside strings and emits no whitespace, so
-`Open` removes what follows the last newline, with the same warning. With
-any other record format (for example `template`) a record can contain a
-newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED instead of
-guessing: inspect the end of the file, remove the partial record (or
-truncate the file), then restart.
+The destination never shortens a file it did not write, or whose committed
+length it cannot prove. Without a recorded length `Open` therefore does the
+following, and changes nothing unless it says so:
+
+- The output is empty, or does not exist: it is created or used, and a
+  length is recorded.
+- The output is not empty and `<path>.committed` does not exist (a binary
+  file, another program's file, an output of v0.12.0 or earlier, or one
+  whose `<path>.committed` was deleted): `Open` fails with
+  FILE_OUTPUT_UNCOMMITTED, naming the path, and leaves no
+  `<path>.committed` behind. Point `path` at a new file, or, for an output
+  of this connector that ends with a newline, create an empty
+  `<path>.committed` and restart.
+- `<path>.committed` exists but is empty (the destination stopped cleanly,
+  or you created it) and the output ends with a newline: nothing is cut.
+- `<path>.committed` is empty and the output does not end with a newline
+  (a crash of v0.12.0 or earlier, or another program's file): `Open` fails
+  with FILE_OUTPUT_TAIL_UNTERMINATED instead of guessing where the last
+  complete record ends. Inspect the end of the file and remove the partial
+  record, or truncate the file, then restart.
+
+`allowTruncateUncommitted: true` is the explicit, loud opt-in for the last
+two cases: `Open` then adopts the output, and cuts it back to its last
+newline, **deleting everything after it, all of the file if it has no
+newline**, and logs a warning with the path, the old and new size and the
+bytes removed. It only cuts when a record cannot contain a newline. That is
+decided by the record format's name: every format whose name ends in
+`/json` (the default `opencdc/json`, and `debezium/json`) is encoded by the
+SDK's JSON encoder, which escapes newlines inside strings and emits no
+whitespace. With any other record format (for example `template`) a record
+can contain a newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED
+even with the setting. Use it for one start, on an output of v0.12.0 or
+earlier that a crash may have torn, or on an output whose v0.13.0 marker is
+followed by bytes (see Upgrading), and unset it afterwards. With a valid v2
+`<path>.committed`, cutting back to L is crash recovery, always done when
+the proof above holds, and needs no setting.
 
 When the output is empty but `<path>.committed` holds a length (the output
 was deleted or emptied), the destination starts again from empty with a
 warning. When the output is shorter than the recorded length, or the
-recorded length does not end a line, `Open` fails with
-FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
+recorded length does not end a line, or the output is another file than the
+one recorded, or longer than the end E of the batch in flight, `Open` fails
+with FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
 nor an operating-system crash can cause this: the output was truncated,
-replaced or restored from a backup without its `<path>.committed`, or the
-storage lost writes it had reported as synced. Check the file. If it holds
-what you expect, delete `<path>.committed` and restart: the output is then
-kept up to its last newline, under the rule above for a missing length.
+replaced, appended to or restored from a backup without its
+`<path>.committed`, or the storage lost writes it had reported as synced. Check the file. If it holds
+what you expect and ends with a newline, replace `<path>.committed` with an
+empty file and restart; the rules above for an empty length then apply.
 Otherwise restore the output and `<path>.committed` together from the same
-backup. A `<path>.committed` that is not 0 or 8 bytes long, is a symlink or
+backup. A `<path>.committed` that is not 0, 8 or 40 bytes long, does not start with the v2 magic, is a symlink or
 is not a regular file fails with FILE_COMMITTED_LENGTH_INVALID. A path that
 is not a regular file (a device such as `/dev/stdout`, a FIFO) is written
 as before, without `<path>.committed` and without fsync.
 
-The destination owns its output file: do not point two destinations, or
-another writer, at the same path, and do not let a source's
-`rotatedPattern` match `<path>.committed`.
+**The output file must be owned by this destination.** Do not point two
+destinations, or any other writer, at the same path, and do not let a
+source's `rotatedPattern` match `<path>.committed`. While it is open, the
+destination holds an exclusive advisory lock on the output (`flock` on
+unix; on Windows `LockFileEx` on one byte past the end of any real file, so
+reads and writes are unaffected). A second destination, in the same process
+or another, fails `Open` with FILE_OUTPUT_LOCKED and changes nothing. The
+lock is advisory: a writer that does not take it (an editor, `echo >>`,
+v0.12.0 or earlier) is not excluded, and is unsupported. That the output
+has no other writer is a precondition of the committed-length marker: bytes
+such a writer appends while a batch is in flight cannot be told from the
+batch's own bytes, and a crash recovery then removes them.
 
-Downgrading: v0.12.0 and earlier ignore `<path>.committed` and append to
-the output without updating it. After a clean stop the file is empty and
-nothing is lost when you upgrade again. After a crash it still holds a
-length, and if an older version then appends acknowledged records, the
-next `Open` of this version cuts them off as unacknowledged: those records
-are removed from the output and not delivered again. So when you go back to
-an older version after a crash, delete `<path>.committed` before starting
-this version again.
+Upgrading from v0.13.0: its `<path>.committed` holds only L (8 bytes), with no
+identity and no E, so after a crash `Open` cannot tell whether the bytes past
+L are a batch that was never acknowledged or records written since. If the
+output is exactly L bytes long (a clean stop or a crash between batches), it
+is kept and the marker is rewritten as v2 on this first `Open`. If it is
+longer, `Open` fails with FILE_COMMITTED_LENGTH_MISMATCH and changes nothing:
+inspect the end of the file. If the extra bytes are a torn batch, set
+`allowTruncateUncommitted: true` for that one start and `Open` cuts back to
+L; if they are records you want to keep, replace `<path>.committed` with an
+empty file (the output must end with a newline). Once a v2 marker is written
+this version can be stopped and started freely.
+
+Downgrading. v0.13.0 does not know the v2 marker: while `<path>.committed`
+holds 40 bytes it refuses to open the output with
+FILE_COMMITTED_LENGTH_INVALID (it accepts only 0 or 8 bytes). The way back is
+to **replace `<path>.committed` with an EMPTY file** (`: > <path>.committed`,
+keeping its mode), after a clean stop, or after a crash once you have
+checked that the output ends with a newline. **Do not delete it**: an older
+version that finds no `<path>.committed` next to a non-empty output cuts it
+back to its last newline, which is the data loss this section exists to
+prevent (v0.13.0 does so, and v0.12.0 and earlier append without any
+marker). v0.12.0 and earlier ignore `<path>.committed` altogether and append
+to the output without updating it. After a clean stop the marker is empty
+and nothing is lost when you upgrade again. After a crash it still holds a
+marker, and if an older version then appends acknowledged records, the next
+`Open` of this version finds the output longer than E and fails with
+FILE_COMMITTED_LENGTH_MISMATCH without removing anything. Replace
+`<path>.committed` with an empty file if the output ends with a newline
+(see FILE_OUTPUT_TAIL_UNTERMINATED above if the older version was stopped
+mid-write), then start this version again.
 
 Windows: the destination is compile-checked on Windows but not tested
 there. The output and `<path>.committed` are flushed with FlushFileBuffers;
@@ -353,6 +442,20 @@ pipelines:
           # Type: string
           # Required: yes
           path: ""
+          # AllowTruncateUncommitted lets Open work with an output it cannot
+          # prove it wrote: a non-empty file with no <path>.committed file, or
+          # an output that does not end with a newline and has no recorded
+          # committed length. By default Open refuses both
+          # (FILE_OUTPUT_UNCOMMITTED, FILE_OUTPUT_TAIL_UNTERMINATED) and never
+          # shortens the file. When set, Open appends to such a file and, with a
+          # */json record format, first cuts off everything after its last
+          # newline: DATA THAT IS NOT A WHOLE LINE IS DELETED, up to the whole
+          # file when it has no newline (a binary file). Set it only for an
+          # output of v0.12.0 or earlier that a crash may have left with a
+          # partial last line, and unset it again after the first start.
+          # Type: bool
+          # Required: no
+          allowTruncateUncommitted: "false"
           # DirSyncAcceptUnsupported makes Open continue, with a warning, when
           # the filesystem rejects an fsync of the output's directory as
           # unsupported (EINVAL, ENOTSUP or EOPNOTSUPP; some network and FUSE
