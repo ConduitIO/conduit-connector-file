@@ -127,8 +127,7 @@ func TestDestination_OpenCutsToValidCommittedLengthWithoutOptIn(t *testing.T) {
 			ctx, logs := logCtx()
 			d := openDest(ctx, t, path)
 			writeAll(t, d, benchmarkRecord(1))
-			kill(d)
-			appendBytes(t, path, tail)
+			crashMidBatch(t, d, tail)
 
 			d, err := openRaw(ctx, path, false)
 			if err != nil {
@@ -160,8 +159,7 @@ func TestDestination_RestartAfterCrashNeedsNoOptIn(t *testing.T) {
 		t.Fatalf("Open after a crash before the first write: %v", err)
 	}
 	writeAll(t, d, benchmarkRecord(1))
-	kill(d) // crash after an acknowledged batch
-	appendBytes(t, path, `{"torn`)
+	crashMidBatch(t, d, `{"torn`) // crash mid-batch, after an acknowledged one
 
 	d, err = openRaw(ctx, path, false)
 	if err != nil {

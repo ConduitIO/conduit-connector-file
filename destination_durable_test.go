@@ -105,10 +105,14 @@ func TestDestination_WriteSyncsOutputBeforeCommittedLength(t *testing.T) {
 			t.Fatalf("Write %d = (%d, %v)", i, n, err)
 		}
 		size := int64(len(readFile(t, path)))
-		// The output is synced with all of the batch in it while the length
-		// still ends at the previous batch; the committed-length file is
-		// synced once it holds the new length; both before Write returned.
+		// The marker that names the batch's end is synced before any of
+		// the batch is written (the length still ends at the previous
+		// batch, the output has not grown); the output is synced with all
+		// of the batch in it while the length still ends at the previous
+		// batch; the committed-length file is synced once it holds the new
+		// length; all before Write returned.
 		assertSyncs(t, fmt.Sprintf("Write %d", i), events, []syncEvent{
+			{"committed", before, before},
 			{"output", before, size},
 			{"committed", size, size},
 		})
@@ -123,8 +127,7 @@ func TestDestination_OpenSyncsCutBeforeCommittedLength(t *testing.T) {
 	d := openDest(context.Background(), t, path)
 	writeAll(t, d, benchmarkRecord(1))
 	committed := readCommitted(t, path)
-	kill(d)
-	appendBytes(t, path, `{"torn":`)
+	crashMidBatch(t, d, `{"torn":`)
 
 	var events []syncEvent
 	d = &Destination{config: DestinationConfig{Config: Config{Path: path}}}
@@ -148,9 +151,20 @@ func TestDestination_WriteFailsWhenSyncFails(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.jsonl")
 			var events []syncEvent
 			fail := false
+			commitSyncs := 0
 			d := &Destination{config: DestinationConfig{Config: Config{Path: path}}}
 			d.sync = recordSyncs(t, path, &events, func(file string) error {
 				if fail && file == failing {
+					// For the committed-length file the first sync of a
+					// Write is the batch's end marker, before any byte of
+					// the batch is written; fail the one that follows the
+					// batch, which is the one that commits it.
+					if file == "committed" {
+						commitSyncs++
+						if commitSyncs < 2 {
+							return nil
+						}
+					}
 					return errors.New("injected sync failure")
 				}
 				return nil
@@ -434,5 +448,45 @@ func TestDestination_OpenTwiceWithoutTeardown(t *testing.T) {
 	assertWholeRecords(t, path, benchmarkRecord(1), benchmarkRecord(2))
 	if got := readCommitted(t, path); got != -1 {
 		t.Fatalf("committed length = %d, want none after a clean Teardown", got)
+	}
+}
+
+// The marker that names the end E of a batch is on disk before the first byte
+// of the batch is: an operating-system crash can then never leave bytes past
+// L that no marker vouches for.
+func TestDestination_BatchEndIsDurableBeforeBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	d := &Destination{config: DestinationConfig{Config: Config{Path: path}}}
+	if err := d.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Teardown(context.Background()) })
+	writeAll(t, d, benchmarkRecord(1))
+	size := int64(len(readFile(t, path)))
+	batch := []opencdc.Record{benchmarkRecord(2), benchmarkRecord(3)}
+	var want int64
+	for _, r := range batch {
+		want += int64(len(r.Bytes())) + 1
+	}
+
+	checked := false
+	d.sync = func(f *os.File) error {
+		if f == d.committed && !checked {
+			checked = true
+			m := readMarker(t, path)
+			if m.Length != size || m.End != size+want {
+				t.Errorf("marker at the first sync = (L %d, E %d), want (%d, %d)", m.Length, m.End, size, size+want)
+			}
+			if got := int64(len(readFile(t, path))); got != size {
+				t.Errorf("the output holds %d bytes when E is synced, want %d: the batch was written first", got, size)
+			}
+		}
+		return f.Sync()
+	}
+	if _, err := d.Write(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if !checked {
+		t.Fatal("the committed-length file was never synced")
 	}
 }

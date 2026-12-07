@@ -15,7 +15,7 @@
 package file
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,21 +29,19 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
-// writerBufferSize is the capacity of the bufio.Writer that sits between the
-// destination and the file. Buffering amortizes the write(2) syscall across
-// many records: when records are batched (sdk.batch.size, 1000 by default)
-// a batch is written in a few large syscalls, one per full buffer, instead of
-// one syscall per record. One CDC record line is typically a few hundred
-// bytes, so a full buffer holds on the order of a hundred records.
-const writerBufferSize = 64 * 1024
-
 type Destination struct {
 	sdk.UnimplementedDestination
 
 	config DestinationConfig
 
-	file   *os.File
-	writer *bufio.Writer
+	file *os.File
+	// batch holds the encoded lines of the batch being written. The batch is
+	// encoded first so that its end E is known before any of it is written
+	// (see beginBatch); the buffer is reused between batches.
+	batch bytes.Buffer
+	// state is the committed length and the output's identity (see
+	// committed.go); only meaningful while committed is non-nil.
+	state commitState
 	// committed is the committed-length file (see committed.go), nil when the
 	// output is not a regular file.
 	committed *os.File
@@ -67,7 +65,7 @@ type Destination struct {
 	// mu serializes access to file, writer, committed, data and failed, and
 	// Open holds it throughout, so a Write never sees a half-opened
 	// destination. The SDK calls
-	// Write from a single goroutine, but a bufio.Writer is not safe for
+	// Write from a single goroutine, but a bytes.Buffer is not safe for
 	// concurrent use, and a batching strategy (or a future caller) can invoke
 	// Write from more than one goroutine. The mutex is uncontended on the hot
 	// path.
@@ -172,7 +170,7 @@ func (d *Destination) Open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	committed, data, err := openCommitted(ctx, openerFrom(ctx), d.config.Path, file, d.newlineFreeFormat(), d.config.AllowTruncateUncommitted, d.syncer())
+	committed, data, state, err := openCommitted(ctx, openerFrom(ctx), d.config.Path, file, d.newlineFreeFormat(), d.config.AllowTruncateUncommitted, d.syncer())
 	if err != nil {
 		_ = file.Close()
 		return err
@@ -233,7 +231,7 @@ func (d *Destination) Open(ctx context.Context) error {
 	d.file = file
 	d.committed = committed
 	d.data = data
-	d.writer = bufio.NewWriterSize(file, writerBufferSize)
+	d.state = state
 	// Invariant 3 and 6: a failed Write is forgotten only here, after Open
 	// cut the output back to its committed length and made the cut durable,
 	// so the next batch is appended to the end of the last acknowledged one
@@ -261,54 +259,34 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 		return 0, fmt.Errorf("write to output file %q: an earlier write failed; the destination must be opened again "+
 			"(Open removes the unacknowledged part of the failed batch)", d.config.Path)
 	}
-	// written counts the records whose line is in the buffer. A record that
-	// cannot be encoded stops the batch here: the ones before it are made
-	// durable and acknowledged below, and the error says which one failed.
+	// Encode the whole batch first: its end E must be on disk before its
+	// first byte is (beginBatch). A record that cannot be encoded stops the
+	// batch there: the ones before it are made durable and acknowledged below,
+	// and the error says which one failed. Nothing of it is written.
+	d.batch.Reset()
 	written := 0
 	var encodeErr error
 	for i, r := range recs {
-		// Marshal the record once and write it plus its line terminator into the
-		// buffer. Writing the bytes and the newline separately avoids the extra
-		// allocation and copy that append(r.Bytes(), '\n') used to do per record.
 		b, err := recordBytes(r)
 		if err != nil {
-			// Nothing of this record is in the buffer, so the output still
-			// ends with a whole line and the destination stays usable.
 			encodeErr = fmt.Errorf("record %d of %d (position %q) cannot be encoded: %w", i, len(recs), r.Position, err)
 			break
 		}
-		if _, err := d.writer.Write(b); err != nil {
-			// A buffered writer can fail here if a buffer-full flush (or a direct
-			// write of an oversized record) hits the file error. At that point we
-			// can no longer attribute which records reached the file, so we report
-			// zero written and let the whole batch be redelivered (at-least-once).
-			d.failed = true
-			return 0, err
-		}
-		if err := d.writer.WriteByte('\n'); err != nil {
-			d.failed = true
-			return 0, err
-		}
+		d.batch.Write(b)
+		d.batch.WriteByte('\n')
 		written++
 	}
-
-	// Invariant 1: ack only after the destination confirms the durable write.
-	// The SDK acks every record in this batch as soon as Write returns, so the
-	// buffered bytes must be flushed to the file before we return. Flushing
-	// once here batches the flush across the whole batch instead of per
-	// record; commit then makes the batch and its length durable.
-	if err := d.writer.Flush(); err != nil {
-		d.failed = true
-		return 0, err
+	if d.batch.Cap() > maxRetainedBatch {
+		defer func() { d.batch = bytes.Buffer{} }()
 	}
-	// Invariant 1 (and 3, 6): ack only after the batch and the committed
-	// length that ends it are both on disk, in that order (see commit). Until
-	// the length is durable, the next Open treats the batch as never written
-	// and removes it, which is correct only because it was not acknowledged
-	// yet.
-	if err := d.commit(); err != nil {
-		d.failed = true
-		return 0, err
+	if written > 0 {
+		if err := d.writeBatch(); err != nil {
+			// A buffered or partial write can no longer be attributed to
+			// records: report none written and let the whole batch be
+			// redelivered (at-least-once). Only Open can cut back.
+			d.failed = true
+			return 0, err
+		}
 	}
 
 	// Invariant 1: n is the number of records durably written, so the SDK
@@ -318,6 +296,51 @@ func (d *Destination) Write(_ context.Context, recs []opencdc.Record) (int, erro
 		return written, encodeErr
 	}
 	return len(recs), nil
+}
+
+// maxRetainedBatch is the largest batch buffer kept for the next batch.
+const maxRetainedBatch = 64 << 20
+
+// writeBatch writes d.batch to the output and makes it, and the new committed
+// length, durable. For a regular file the order is the one in committed.go:
+// marker (L, E) fsynced, batch written, output fsynced, marker (E, E) fsynced.
+func (d *Destination) writeBatch() error {
+	sync := d.syncer()
+	n := int64(d.batch.Len())
+	if d.committed != nil {
+		// Invariant 3 and 6: guard: batch-end-recorded-first tests=TestDestination_BatchEndIsDurableBeforeBatch
+		// E is durable before the first byte of the batch is written.
+		m := marker{Length: d.state.length, End: d.state.length + n, ID: d.state.id}
+		if err := beginBatch(d.config.Path, d.committed, m, sync); err != nil {
+			return err
+		}
+	}
+	if _, err := d.file.Write(d.batch.Bytes()); err != nil {
+		return err
+	}
+	if d.committed == nil {
+		return nil
+	}
+	// Invariant 1 (and 3, 6): ack only after the batch and the committed
+	// length that ends it are both on disk, in that order (see
+	// commitLength). Until the length is durable, the next Open treats the
+	// batch as never written and removes it, which is correct only because it
+	// was not acknowledged yet.
+	info, err := d.file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat output file %q: %w", d.config.Path, err)
+	}
+	// The length is taken from the file, so a change made outside the
+	// connector while it runs is noticed and never committed.
+	if want := d.state.length + n; info.Size() != want {
+		return fmt.Errorf("output file %q is %d bytes long after a batch that should end at %d: it was changed outside the connector", d.config.Path, info.Size(), want)
+	}
+	end := d.state.length + n
+	if err := commitLength(d.config.Path, d.data, d.committed, marker{Length: end, End: end, ID: d.state.id}, sync); err != nil {
+		return err
+	}
+	d.state.length = end
+	return nil
 }
 
 // recordBytes returns the line the destination writes for r. opencdc.Record.Bytes
@@ -343,35 +366,6 @@ func (d *Destination) newlineFreeFormat() bool {
 	return f == nil || strings.HasSuffix(*f, "/json")
 }
 
-// commit makes the output durable and records its current length as the
-// committed length, durably. The order is what makes the length safe to cut
-// back to after an operating-system crash or a power loss, where the page
-// cache of the output and of the committed-length file reach the disk
-// independently:
-//
-//  1. fsync the output: every byte the length will cover is on disk;
-//  2. pwrite the length;
-//  3. fsync the committed-length file;
-//  4. return, and the SDK acknowledges the batch.
-//
-// So the committed length on disk never covers bytes that are not on disk,
-// and every acknowledged byte is on disk and covered by it. After any crash
-// the length on disk is at most one batch behind the durable output, and
-// that batch was not acknowledged.
-//
-// The length is taken from the file, not counted, so it stays right if the
-// output is truncated outside the connector while it runs.
-func (d *Destination) commit() error {
-	if d.committed == nil {
-		return nil
-	}
-	info, err := d.file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat output file %q: %w", d.config.Path, err)
-	}
-	return commitLength(d.config.Path, d.data, d.committed, info.Size(), d.syncer())
-}
-
 // syncer returns the function that makes a file durable.
 func (d *Destination) syncer() func(*os.File) error {
 	if d.sync != nil {
@@ -391,13 +385,11 @@ func (d *Destination) Teardown(context.Context) error {
 		return nil
 	}
 
-	// Flush before close so a graceful shutdown never drops bytes that were
-	// buffered but not yet written to the file. Every Write ends with a
-	// flush and a commit, so the buffer is empty here unless a Write failed,
-	// and then failed is set and the length is kept anyway.
-	flushErr := d.writer.Flush()
+	// Every Write writes and commits its whole batch before it returns, so
+	// nothing is buffered here; after a failed Write failed is set and the
+	// marker is kept for the next Open.
 	closeErr := d.file.Close()
-	if flushErr != nil || closeErr != nil {
+	if closeErr != nil {
 		// The output may not have been finished cleanly: keep the committed
 		// length so the next Open cuts back to it.
 		d.failed = true
@@ -407,8 +399,8 @@ func (d *Destination) Teardown(context.Context) error {
 	if d.data != nil {
 		dataErr = d.data.Close()
 	}
-	d.file, d.writer, d.committed, d.data = nil, nil, nil, nil
-	return errors.Join(flushErr, closeErr, committedErr, dataErr)
+	d.file, d.committed, d.data = nil, nil, nil
+	return errors.Join(closeErr, committedErr, dataErr)
 }
 
 // closeCommitted closes the committed-length file. After a clean run the output

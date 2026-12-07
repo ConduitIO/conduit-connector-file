@@ -82,7 +82,9 @@ format, which v0.10.x cannot read.
 > the file and remove the partial record, or set `allowTruncateUncommitted:
 > true` for the first start to have `Open` cut the output back to its last
 > newline (and unset it afterwards). An output the destination wrote itself
-> (v0.13.0 or later) already has `<path>.committed` and is unaffected.
+> (v0.13.0 or later) already has `<path>.committed` and is unaffected,
+> except that a v0.13.0 marker followed by bytes is refused too (see
+> Upgrading from v0.13.0 below), and the marker moves to a new format.
 
 > **Output files created by earlier versions stay world-readable (0644).**
 > This version creates them 0600, but it never changes the mode of an
@@ -170,7 +172,7 @@ batches (the engine or the SDK then picks the batch size).
 A process that is killed while writing (SIGKILL, the OOM killer) can leave
 the file ending in part of a line: Linux stops a write at a page boundary
 when the process is killed. On `Open` the destination cuts the file back
-to the length recorded in `<path>.committed`, and logs a warning with the
+to the length L recorded in `<path>.committed`, and logs a warning with the
 path, the old and new size and the number of bytes removed. Those bytes are
 the start of a batch that was never acknowledged and is delivered again, so
 the next record never lands on a partial line. After an operating-system
@@ -178,10 +180,25 @@ crash the recorded length can be behind the output by at most that one
 batch (the output was synced, the length was not yet), and the cut removes
 only that unacknowledged batch.
 
+The cut happens only when `Open` can prove those bytes are that batch.
+Before it writes a batch, the destination records in `<path>.committed`
+where the batch ends (E) and fsyncs it; it then writes the batch, fsyncs the
+output, and records the new length. The marker also holds the device and
+inode of the output (on Windows the volume serial number and file index).
+`Open` cuts only when the output is the same file and L <= size <= E.
+Anything else fails with FILE_COMMITTED_LENGTH_MISMATCH and changes
+nothing: a different file at the same path (replaced, copied or restored
+from a backup), or bytes past E, which the batch in flight did not write
+(for example records an older version appended after a downgrade, which may
+be acknowledged data). This costs one more small write and fsync per batch
+than v0.13.0 (three fsyncs instead of two).
+
 `<path>.committed` is part of the output: keep it with the file (it has
 the output file's mode), back it up and restore it together with the file,
-and do not edit it. It holds 8 bytes while the destination runs and is
-emptied when the destination stops cleanly.
+and do not edit it. It holds 40 bytes (format v2: the magic `FILECMT2`, L, E,
+device and inode) while the destination runs and is emptied when the
+destination stops cleanly. v0.13.0 wrote 8 bytes (L alone), with no identity
+and no E; see Upgrading below.
 
 The destination never shortens a file it did not write, or whose committed
 length it cannot prove. Without a recorded length `Open` therefore does the
@@ -215,22 +232,24 @@ SDK's JSON encoder, which escapes newlines inside strings and emits no
 whitespace. With any other record format (for example `template`) a record
 can contain a newline, so `Open` fails with FILE_OUTPUT_TAIL_UNTERMINATED
 even with the setting. Use it for one start, on an output of v0.12.0 or
-earlier that a crash may have torn, and unset it afterwards. With a valid
-8-byte `<path>.committed`, cutting back to the recorded length is crash
-recovery, always done, and needs no setting.
+earlier that a crash may have torn, or on an output whose v0.13.0 marker is
+followed by bytes (see Upgrading), and unset it afterwards. With a valid v2
+`<path>.committed`, cutting back to L is crash recovery, always done when
+the proof above holds, and needs no setting.
 
 When the output is empty but `<path>.committed` holds a length (the output
 was deleted or emptied), the destination starts again from empty with a
 warning. When the output is shorter than the recorded length, or the
-recorded length does not end a line, `Open` fails with
-FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
+recorded length does not end a line, or the output is another file than the
+one recorded, or longer than the end E of the batch in flight, `Open` fails
+with FILE_COMMITTED_LENGTH_MISMATCH without changing anything. Neither a kill
 nor an operating-system crash can cause this: the output was truncated,
-replaced or restored from a backup without its `<path>.committed`, or the
-storage lost writes it had reported as synced. Check the file. If it holds
+replaced, appended to or restored from a backup without its
+`<path>.committed`, or the storage lost writes it had reported as synced. Check the file. If it holds
 what you expect and ends with a newline, replace `<path>.committed` with an
 empty file and restart; the rules above for an empty length then apply.
 Otherwise restore the output and `<path>.committed` together from the same
-backup. A `<path>.committed` that is not 0 or 8 bytes long, is a symlink or
+backup. A `<path>.committed` that is not 0, 8 or 40 bytes long, does not start with the v2 magic, is a symlink or
 is not a regular file fails with FILE_COMMITTED_LENGTH_INVALID. A path that
 is not a regular file (a device such as `/dev/stdout`, a FIFO) is written
 as before, without `<path>.committed` and without fsync.
@@ -239,15 +258,28 @@ The destination owns its output file: do not point two destinations, or
 another writer, at the same path, and do not let a source's
 `rotatedPattern` match `<path>.committed`.
 
-Downgrading: v0.12.0 and earlier ignore `<path>.committed` and append to
-the output without updating it. After a clean stop the file is empty and
-nothing is lost when you upgrade again. After a crash it still holds a
-length, and if an older version then appends acknowledged records, the
-next `Open` of this version cuts them off as unacknowledged: those records
-are removed from the output and not delivered again. So when you go back to
-an older version after a crash, replace `<path>.committed` with an empty file
-before starting this version again (and, if that older version was
-stopped mid-write, see FILE_OUTPUT_TAIL_UNTERMINATED above).
+Upgrading from v0.13.0: its `<path>.committed` holds only L (8 bytes), with no
+identity and no E, so after a crash `Open` cannot tell whether the bytes past
+L are a batch that was never acknowledged or records written since. If the
+output is exactly L bytes long (a clean stop or a crash between batches), it
+is kept and the marker is rewritten as v2 on this first `Open`. If it is
+longer, `Open` fails with FILE_COMMITTED_LENGTH_MISMATCH and changes nothing:
+inspect the end of the file. If the extra bytes are a torn batch, set
+`allowTruncateUncommitted: true` for that one start and `Open` cuts back to
+L; if they are records you want to keep, replace `<path>.committed` with an
+empty file (the output must end with a newline). Once a v2 marker is written
+this version can be stopped and started freely.
+
+Downgrading: v0.13.0 and earlier ignore the v2 format, and v0.12.0 and
+earlier ignore `<path>.committed` altogether and append to the output
+without updating it. After a clean stop the file is empty and nothing is
+lost when you upgrade again. After a crash it still holds a marker, and if
+an older version then appends acknowledged records, the next `Open` of this
+version finds the output longer than E and fails with
+FILE_COMMITTED_LENGTH_MISMATCH without removing anything. Replace
+`<path>.committed` with an empty file if the output ends with a newline
+(see FILE_OUTPUT_TAIL_UNTERMINATED above if the older version was stopped
+mid-write), then start this version again.
 
 Windows: the destination is compile-checked on Windows but not tested
 there. The output and `<path>.committed` are flushed with FlushFileBuffers;

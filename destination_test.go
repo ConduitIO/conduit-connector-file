@@ -175,7 +175,7 @@ func TestDestinationWriteOversizedRecord(t *testing.T) {
 		Key:       opencdc.StructuredData{"id": 1},
 		Payload: opencdc.Change{
 			After: opencdc.StructuredData{
-				"blob": strings.Repeat("x", writerBufferSize*2),
+				"blob": strings.Repeat("x", 128*1024),
 			},
 		},
 	}

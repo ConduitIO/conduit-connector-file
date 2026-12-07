@@ -101,8 +101,8 @@ func setCommitted(t *testing.T, path string, n uint64) {
 	}
 }
 
-// readCommitted returns the committed length recorded for path, or -1 if
-// none is (the file is missing or empty).
+// readCommitted returns the committed length recorded for path (legacy or v2
+// marker), or -1 if none is (the file is missing or empty).
 func readCommitted(t *testing.T, path string) int64 {
 	t.Helper()
 	b, err := os.ReadFile(committedPath(path))
@@ -112,10 +112,43 @@ func readCommitted(t *testing.T, path string) int64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) != 8 {
-		t.Fatalf("committed-length file is %d bytes", len(b))
+	switch len(b) {
+	case committedSize:
+		return int64(binary.BigEndian.Uint64(b)) //nolint:gosec // test
+	case committedSizeV2:
+		return int64(binary.BigEndian.Uint64(b[8:16])) //nolint:gosec // test
 	}
-	return int64(binary.BigEndian.Uint64(b)) //nolint:gosec // test
+	t.Fatalf("committed-length file is %d bytes", len(b))
+	return 0
+}
+
+// readMarker returns the v2 marker recorded for path.
+func readMarker(t *testing.T, path string) marker {
+	t.Helper()
+	b, err := os.ReadFile(committedPath(path))
+	if err != nil || len(b) != committedSizeV2 {
+		t.Fatalf("committed-length file: %d bytes, %v; want a v2 marker", len(b), err)
+	}
+	return marker{
+		Length: int64(binary.BigEndian.Uint64(b[8:16])),  //nolint:gosec // test
+		End:    int64(binary.BigEndian.Uint64(b[16:24])), //nolint:gosec // test
+		ID:     fileIdent{Dev: binary.BigEndian.Uint64(b[24:32]), Ino: binary.BigEndian.Uint64(b[32:40])},
+	}
+}
+
+// crashMidBatch leaves d as a kill in the middle of a batch does: the marker
+// says the batch in flight ends len(tail) bytes past the committed length, and
+// tail is what reached the output. d is killed.
+func crashMidBatch(t *testing.T, d *Destination, tail string) {
+	t.Helper()
+	m := marker{Length: d.state.length, End: d.state.length + int64(len(tail)), ID: d.state.id}
+	if err := beginBatch(d.config.Path, d.committed, m, d.syncer()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.file.WriteString(tail); err != nil {
+		t.Fatal(err)
+	}
+	kill(d)
 }
 
 // assertWholeRecords asserts that path holds exactly want, one JSON record per
@@ -162,12 +195,11 @@ func TestDestination_OpenCutsBackToCommittedLength(t *testing.T) {
 			d := openDest(ctx, t, path)
 			writeAll(t, d, benchmarkRecord(1))
 			writeAll(t, d, benchmarkRecord(2))
-			kill(d)
 			committed := readCommitted(t, path)
 			if size := int64(len(readFile(t, path))); committed != size {
 				t.Fatalf("committed length %d after the last acknowledged Write, want the file size %d", committed, size)
 			}
-			appendBytes(t, path, tail)
+			crashMidBatch(t, d, tail)
 
 			d = openDest(ctx, t, path)
 			writeAll(t, d, benchmarkRecord(3)) // the redelivery
