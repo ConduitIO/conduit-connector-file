@@ -44,7 +44,7 @@ const (
 	// ErrCodeCommittedLengthMismatch: the destination's committed-length file
 	// (<path>.committed) does not describe the output file: the output is
 	// shorter than the committed length (and not empty), the committed length
-	// does not end a line, the output is not the file (device and inode) the
+	// does not end a line, the output is not the file (inode) the
 	// marker was recorded for, it is longer than the end of the batch in
 	// flight, or a v0.13.0 marker is followed by bytes it cannot account for. The destination fsyncs the output before it
 	// records a length, so a kill or an operating-system crash cannot cause

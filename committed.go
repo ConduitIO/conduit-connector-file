@@ -112,7 +112,7 @@ const (
 	committedMagic = "FILECMT2"
 )
 
-// fileIdent identifies a file on its device: the device and the inode (on
+// fileIdent identifies a file: the inode decides, the device is kept for diagnostics (on
 // Windows the volume serial number and the file index).
 type fileIdent struct{ Dev, Ino uint64 }
 
@@ -508,12 +508,15 @@ func lengthToKeep(ctx context.Context, path string, c *os.File, csize int64, exi
 		return 0, false, mismatch(fmt.Sprintf("the output file is %d bytes long, shorter than the %d bytes the destination committed", size, committed))
 	}
 	if !legacy {
-		// Invariant 3 and 6: guard: committed-identity-checked tests=TestDestination_OpenRefusesReplacedOutput
+		// Invariant 3 and 6: guard: committed-identity-checked tests=TestDestination_OpenRefusesReplacedOutput|TestDestination_OpenAcceptsSameInodeOtherDevice
 		// The recorded length belongs to one file. Another file at the same
 		// path (replaced, restored from a backup, copied) is never cut.
-		if m.ID != id {
-			return 0, false, mismatch(fmt.Sprintf("the output file (device %d, inode %d) is not the file the committed length was recorded for (device %d, inode %d)",
-				id.Dev, id.Ino, m.ID.Dev, m.ID.Ino))
+		// The device number is not compared: it changes across a remount
+		// (overlay, NFS, a moved volume) of the very same file. It is kept in
+		// the marker for diagnostics.
+		if m.ID.Ino != id.Ino {
+			return 0, false, mismatch(fmt.Sprintf("the output file (inode %d) is not the file the committed length was recorded for (inode %d)",
+				id.Ino, m.ID.Ino))
 		}
 		// Invariant 3 and 6: guard: committed-batch-end-bound tests=TestDestination_OpenRefusesBytesPastBatchEnd
 		// Bytes past E were not written by the batch in flight: another

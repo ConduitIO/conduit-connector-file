@@ -183,9 +183,11 @@ only that unacknowledged batch.
 The cut happens only when `Open` can prove those bytes are that batch.
 Before it writes a batch, the destination records in `<path>.committed`
 where the batch ends (E) and fsyncs it; it then writes the batch, fsyncs the
-output, and records the new length. The marker also holds the device and
-inode of the output (on Windows the volume serial number and file index).
-`Open` cuts only when the output is the same file and L <= size <= E.
+output, and records the new length. The marker also holds the inode of the
+output (on Windows the file index), and the device number for diagnostics.
+`Open` cuts only when the inode is the same and L <= size <= E. The device
+number is not compared, so a remount (overlay, NFS, a moved volume) after a
+crash does not refuse the output.
 Anything else fails with FILE_COMMITTED_LENGTH_MISMATCH and changes
 nothing: a different file at the same path (replaced, copied or restored
 from a backup), or bytes past E, which the batch in flight did not write
@@ -279,12 +281,20 @@ L; if they are records you want to keep, replace `<path>.committed` with an
 empty file (the output must end with a newline). Once a v2 marker is written
 this version can be stopped and started freely.
 
-Downgrading: v0.13.0 and earlier ignore the v2 format, and v0.12.0 and
-earlier ignore `<path>.committed` altogether and append to the output
-without updating it. After a clean stop the file is empty and nothing is
-lost when you upgrade again. After a crash it still holds a marker, and if
-an older version then appends acknowledged records, the next `Open` of this
-version finds the output longer than E and fails with
+Downgrading. v0.13.0 does not know the v2 marker: while `<path>.committed`
+holds 40 bytes it refuses to open the output with
+FILE_COMMITTED_LENGTH_INVALID (it accepts only 0 or 8 bytes). The way back is
+to **replace `<path>.committed` with an EMPTY file** (`: > <path>.committed`,
+keeping its mode), after a clean stop, or after a crash once you have
+checked that the output ends with a newline. **Do not delete it**: an older
+version that finds no `<path>.committed` next to a non-empty output cuts it
+back to its last newline, which is the data loss this section exists to
+prevent (v0.13.0 does so, and v0.12.0 and earlier append without any
+marker). v0.12.0 and earlier ignore `<path>.committed` altogether and append
+to the output without updating it. After a clean stop the marker is empty
+and nothing is lost when you upgrade again. After a crash it still holds a
+marker, and if an older version then appends acknowledged records, the next
+`Open` of this version finds the output longer than E and fails with
 FILE_COMMITTED_LENGTH_MISMATCH without removing anything. Replace
 `<path>.committed` with an empty file if the output ends with a newline
 (see FILE_OUTPUT_TAIL_UNTERMINATED above if the older version was stopped

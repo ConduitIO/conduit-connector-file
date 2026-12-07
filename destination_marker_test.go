@@ -281,3 +281,39 @@ func TestDestination_SecondDestinationOnSamePathIsRefused(t *testing.T) {
 	}
 	assertWholeRecords(t, path, benchmarkRecord(1), benchmarkRecord(2))
 }
+
+// The identity is the inode: the device number changes when a volume is
+// remounted (overlay, NFS, a moved volume), so a marker recorded under another
+// device number still matches the same file, and another inode never does
+// (TestDestination_OpenRefusesReplacedOutput).
+func TestDestination_OpenAcceptsSameInodeOtherDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	ctx := context.Background()
+	d := openDest(ctx, t, path)
+	writeAll(t, d, benchmarkRecord(1))
+	torn := `{"torn`
+	crashMidBatch(t, d, torn)
+
+	m := readMarker(t, path)
+	m.ID.Dev++ // the volume came back under another device number
+	c, err := os.OpenFile(committedPath(path), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCommitted(c, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err = openRaw(ctx, path, false)
+	if err != nil {
+		t.Fatalf("Open after a remount: %v", err)
+	}
+	writeAll(t, d, benchmarkRecord(2))
+	if err := d.Teardown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertWholeRecords(t, path, benchmarkRecord(1), benchmarkRecord(2))
+}
