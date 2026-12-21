@@ -24,13 +24,25 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
-// TestSource_TeardownWhileReadBlocked drives the real SDK middleware (SDK
-// v0.18.4 Teardown contract): a Read parked in the follower's poll wait (the
-// file has no new line) must return as soon as Teardown cancels its context,
-// well inside the SDK's 30 s reader-exit timeout, and the connector's own
-// Teardown must then run and close the file. If Read ignored its context the
-// SDK would give up after 30 s and skip the connector Teardown, leaking the
-// file descriptor.
+// TestSource_TeardownWhileReadBlocked drives the real SDK middleware with a
+// Read parked in the follower's poll wait (the file has no new line), then
+// calls Teardown. The caller never cancels the Read, so only Teardown can end
+// it. The two subtests cover different paths:
+//
+//   - "batching" (read-ahead on) covers the SDK v0.18.4 Teardown contract. The
+//     connector's Read runs in the SDK's read-ahead goroutine, and Teardown
+//     cancels its context and waits for it (30 s bound) before the connector's
+//     own Teardown runs. Read must return as soon as its context ends. If it
+//     ignored its context, the SDK would give up after 30 s and skip the
+//     connector's Teardown, leaking the file descriptor. Removing the ctx
+//     handling in follower.next and follower.sleep fails this subtest.
+//   - "no batching" (passthrough) does not exercise ctx handling. With batching
+//     off the SDK neither cancels nor waits for Read in Teardown
+//     (ConduitIO/conduit-connector-sdk#453), so the connector's Teardown runs
+//     while Read is still in flight. Read ends because Teardown closes the
+//     follower and the next step returns errFollowerClosed. This subtest covers
+//     that close-while-Read path: mu and the closed flag keep the overlap
+//     safe. It passes with the ctx handling removed.
 func TestSource_TeardownWhileReadBlocked(t *testing.T) {
 	for name, batch := range map[string]string{"no batching": "0", "batching": "10"} {
 		t.Run(name, func(t *testing.T) {
