@@ -102,18 +102,20 @@ type Source struct {
 }
 
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(
-		&Source{
-			config: SourceConfig{
-				DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
-					SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
-						PayloadEnabled: lang.Ptr(false),
-						KeyEnabled:     lang.Ptr(false),
-					},
+	return sdk.SourceWithMiddleware(newSource())
+}
+
+func newSource() *Source {
+	return &Source{
+		config: SourceConfig{
+			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
+				SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
+					PayloadEnabled: lang.Ptr(false),
+					KeyEnabled:     lang.Ptr(false),
 				},
 			},
 		},
-	)
+	}
 }
 
 func (s *Source) Config() sdk.SourceConfig {
