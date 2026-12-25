@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/conduitio/conduit-commons v0.14.0
-	github.com/conduitio/conduit-connector-sdk v0.18.4
+	github.com/conduitio/conduit-connector-sdk v0.18.5
 	github.com/rs/zerolog v1.35.1
 	golang.org/x/sys v0.49.0
 )
